@@ -31,7 +31,7 @@ assert len(feed.history("JD10")) > 20, "JD10 feed empty"
 
 print("\n=== 2. Signal engines ===")
 gold = GoldEngine().analyze(feed.history("GOLD", 300))
-jd = JD10Engine().analyze(feed.history("JD10", 300))
+jd = JD10Engine().analyze(feed.get_jd10_candles())
 print("  GOLD :", gold.as_dict())
 print("  JD10 :", jd.as_dict())
 assert gold.direction in ("BUY", "SELL", "HOLD")
@@ -41,7 +41,8 @@ assert 0 <= jd.confidence <= 100
 
 print("\n=== 3. Ensemble gating ===")
 ens = Ensemble(min_confidence=config.MIN_SIGNAL_CONFIDENCE)
-sigs = ens.analyze_all({s: feed.history(s, 300) for s in config.SYMBOLS})
+sigs = ens.analyze_all({s: feed.history(s, 300) for s in config.SYMBOLS},
+                       jd10_candles=feed.get_jd10_candles())
 print("  Passed gate:", [s.as_dict() for s in sigs])
 
 print("\n=== 4. Styled formatting (ID + EN) ===")

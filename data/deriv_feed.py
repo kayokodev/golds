@@ -34,6 +34,14 @@ class TickFeed:
         self._stop = False
         self._demo_prices = {}
         self._demo_jump_timers = {}
+        # JD10 V7.2: candle buffers for H1, M15, M5 (replaces tick-based engine)
+        self.jd10_candles = {"H1": None, "M15": None, "M5": None}
+        self._jd10_candle_lock = threading.Lock()
+        # Persistent WebSocket connection for JD10 candles (avoids creating
+        # 3 new connections every 15s, which triggers Cloudflare 520 rate-limiting)
+        self._jd10_ws = None
+        self._jd10_ws_lock = threading.Lock()
+        self._jd10_backoff = 10  # seconds; exponential backoff on failures
 
     # ---------- public API ----------
     def start(self):
@@ -51,6 +59,7 @@ class TickFeed:
 
     def stop(self):
         self._stop = True
+        self._close_jd10_ws()
         if self._ws:
             try:
                 self._ws.close()
@@ -69,53 +78,118 @@ class TickFeed:
         with self._lock:
             return self.pip_sizes.get(symbol, 2)
 
-    # ---------- JD10: Deriv Options API (WebSocket) ----------
+    # ---------- JD10: Deriv candle fetcher (V7.2) ----------
     def _live_loop(self):
-        backoff = 2
+        """Fetch JD10 candles (H1/M15/M5) periodically for the V7.2 engine.
+
+        Uses a persistent WebSocket connection — all 3 timeframe requests
+        are sent over a single connection, avoiding the Cloudflare 520
+        rate-limiting that occurs when creating 3 new connections per cycle.
+        Adds exponential backoff on failures.
+        """
         while not self._stop:
             try:
-                self._ws = websocket.WebSocketApp(
-                    config.DERIV_WS_URL,
-                    on_message=self._on_ws_message,
-                    on_open=self._on_ws_open,
-                    on_error=self._on_ws_error,
-                    on_close=self._on_ws_close,
-                )
-                backoff = 2
-                self._ws.run_forever(ping_interval=20, ping_timeout=10)
+                self._fetch_jd10_candles()
+                self._jd10_backoff = 10  # reset backoff on success
             except Exception as e:
-                self._log(f"jd10 live loop error: {e}")
+                self._log(f"jd10 candle fetch error: {e}")
+                # Exponential backoff: 10s → 20s → 40s → max 60s
+                self._jd10_backoff = min(60, self._jd10_backoff * 2)
+                self._log(f"jd10 retry in {self._jd10_backoff}s (backoff)")
             if self._stop:
                 break
-            self._log(f"reconnecting JD10 in {backoff}s ...")
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            time.sleep(self._jd10_backoff)
 
-    def _on_ws_open(self, ws):
-        # public market data: no app_id required on the new endpoint
-        ws.send(json.dumps({"ticks": config.JD10_SYMBOL, "subscribe": 1}))
-        self._log(f"subscribed to {config.JD10_SYMBOL} (Deriv Options API)")
+    def _get_jd10_ws(self):
+        """Get or create the persistent JD10 WebSocket connection."""
+        with self._jd10_ws_lock:
+            if self._jd10_ws is not None:
+                return self._jd10_ws
+            ws = websocket.create_connection(config.DERIV_WS_URL, timeout=20)
+            self._jd10_ws = ws
+            self._log("jd10 WebSocket connected")
+            return ws
 
-    def _on_ws_message(self, _ws, message):
-        try:
-            msg = json.loads(message)
-        except ValueError:
-            return
-        if msg.get("error"):
-            self._log(f"deriv error: {msg['error']}")
-            return
-        tick = msg.get("tick")
-        if tick and tick.get("symbol") == config.JD10_SYMBOL and tick.get("quote") is not None:
-            if tick.get("pip_size") is not None:
-                with self._lock:
-                    self.pip_sizes[config.JD10_SYMBOL] = tick["pip_size"]
-            self._push(config.JD10_SYMBOL, tick["quote"], tick.get("epoch"))
+    def _close_jd10_ws(self):
+        """Close the persistent JD10 WebSocket (will be recreated on next fetch)."""
+        with self._jd10_ws_lock:
+            if self._jd10_ws is not None:
+                try:
+                    self._jd10_ws.close()
+                except Exception:
+                    pass
+                self._jd10_ws = None
+                self._log("jd10 WebSocket closed")
 
-    def _on_ws_error(self, _ws, error):
-        self._log(f"ws error: {error}")
+    def _fetch_jd10_candles(self):
+        """Fetch H1, M15, M5 candles from Deriv over a persistent WebSocket."""
+        import pandas as pd
 
-    def _on_ws_close(self, *_):
-        self._log("ws closed")
+        ws = self._get_jd10_ws()
+        requests = [("H1", 3600), ("M15", 900), ("M5", 300)]
+        results = {}
+
+        # Send all 3 requests and collect responses
+        for tf_label, granularity in requests:
+            payload = {
+                "ticks_history": config.JD10_SYMBOL,
+                "adjust_start_time": 1,
+                "count": 200,
+                "end": "latest",
+                "style": "candles",
+                "granularity": granularity,
+            }
+            ws.send(json.dumps(payload))
+            resp = json.loads(ws.recv())
+            if resp.get("error"):
+                self._log(f"deriv error ({tf_label}): {resp['error']}")
+                continue
+            candles = resp.get("candles", [])
+            if len(candles) < 60:
+                self._log(f"jd10 {tf_label}: only {len(candles)} candles, skipping")
+                continue
+            df = pd.DataFrame(candles)
+            df["epoch"] = df["epoch"].astype(int)
+            for col in ["open", "high", "low", "close"]:
+                df[col] = df[col].astype(float)
+            df = df.sort_values("epoch").reset_index(drop=True)
+            current_time = int(time.time())
+            df = df[df["epoch"] + granularity <= current_time].copy()
+            if len(df) < 60:
+                continue
+            results[tf_label] = df
+
+        # Store results and update price from M5
+        with self._jd10_candle_lock:
+            for tf_label, df in results.items():
+                self.jd10_candles[tf_label] = df
+        if "M5" in results:
+            last_row = results["M5"].iloc[-1]
+            self._push(config.JD10_SYMBOL,
+                       float(last_row["close"]),
+                       int(last_row["epoch"]))
+
+        # If we got at least one timeframe, keep the connection.
+        # If ALL failed, close and reconnect next time (maybe stale connection).
+        if not results:
+            self._log("jd10: all timeframes failed, closing connection for reconnect")
+            self._close_jd10_ws()
+            raise RuntimeError("all JD10 timeframe fetches failed")
+
+    def get_jd10_candles(self):
+        """Return a copy of the current JD10 candle DataFrames.
+
+        Returns None if no candles have been fetched yet (e.g. Deriv API
+        is down or still warming up). This prevents None DataFrames from
+        crashing the signal engine.
+        """
+        with self._jd10_candle_lock:
+            candles = {k: (v.copy() if v is not None else None)
+                       for k, v in self.jd10_candles.items()}
+        # Return None if all timeframes are None (no data yet)
+        if all(v is None for v in candles.values()):
+            return None
+        return candles
 
     # ---------- GOLD: Yahoo Finance (REST polling) ----------
     def _gold_poll_loop(self):
@@ -169,6 +243,7 @@ class TickFeed:
     # ---------- demo mode ----------
     def _demo_prefill(self):
         """Generate ~3 hours of synthetic tick history so indicators warm up instantly."""
+        import pandas as pd
         now = int(time.time())
         ticks_per_min = 10
         for sym in config.SYMBOLS:
@@ -185,11 +260,52 @@ class TickFeed:
                 self._push(sym, price, epoch)
             self._log(f"{sym} demo history pre-filled: {3*60} candles")
 
+        # Build JD10 candle buffers (H1/M15/M5) from demo ticks for V7.2 engine
+        if config.JD10_SYMBOL in self.buffers:
+            jd_ticks = self.buffers[config.JD10_SYMBOL]
+            for tf_label, tf_sec in [("H1", 3600), ("M15", 900), ("M5", 300)]:
+                df = pd.DataFrame(jd_ticks, columns=["epoch", "close"])
+                df["bucket"] = df["epoch"] // tf_sec
+                agg = df.groupby("bucket").agg(
+                    epoch=("epoch", "first"),
+                    open=("close", "first"),
+                    high=("close", "max"),
+                    low=("close", "min"),
+                    close=("close", "last"),
+                ).reset_index()
+                with self._jd10_candle_lock:
+                    self.jd10_candles[tf_label] = agg
+                self._log(f"JD10 demo candles ({tf_label}): {len(agg)} built")
+
     def _demo_loop(self):
         while not self._stop:
             for sym in config.SYMBOLS:
                 self._demo_tick(sym)
+            # Rebuild JD10 candles from the tick buffer every 5 seconds
+            if (self.jd10_candles.get("M5") is not None
+                    and self.jd10_candles["M5"].iloc[-1]["epoch"]
+                    < int(time.time()) - 5 * 300):
+                self._rebuild_demo_candles()
             time.sleep(1.0)
+
+    def _rebuild_demo_candles(self):
+        """Rebuild JD10 candle buffers from the current tick buffer."""
+        import pandas as pd
+        jd_ticks = self.buffers.get(config.JD10_SYMBOL, [])
+        if len(jd_ticks) < 100:
+            return
+        for tf_label, tf_sec in [("H1", 3600), ("M15", 900), ("M5", 300)]:
+            df = pd.DataFrame(jd_ticks, columns=["epoch", "close"])
+            df["bucket"] = df["epoch"] // tf_sec
+            agg = df.groupby("bucket").agg(
+                epoch=("epoch", "first"),
+                open=("close", "first"),
+                high=("close", "max"),
+                low=("close", "min"),
+                close=("close", "last"),
+            ).reset_index()
+            with self._jd10_candle_lock:
+                self.jd10_candles[tf_label] = agg
 
     def _demo_tick(self, symbol: str):
         price = self._demo_prices[symbol]

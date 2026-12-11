@@ -51,7 +51,8 @@ async def signal_loop(bot: Bot):
     while True:
         try:
             ticks_by_symbol = {s: feed.history(s, config.TICK_BUFFER) for s in config.SYMBOLS}
-            sigs = ensemble.analyze_all(ticks_by_symbol)
+            jd10_candles = feed.get_jd10_candles()
+            sigs = ensemble.analyze_all(ticks_by_symbol, jd10_candles=jd10_candles)
             targets = [c for c in [config.GROUP_CHAT_ID] if c]
             for sig in sigs:
                 # JD10 is monitor-only by default (no directional edge on a

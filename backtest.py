@@ -23,10 +23,22 @@ def main():
     ap.add_argument("--cost-gold", type=float, default=0.05, help="gold cost %% per trade")
     ap.add_argument("--cost-jd10", type=float, default=0.15, help="JD10 cost %% per trade")
     ap.add_argument("--stop", type=float, default=0.8, help="stop-loss %% from entry")
-    ap.add_argument("--tp", type=float, default=2.0, help="take-profit %% from entry")
+    ap.add_argument("--tp", type=float, default=2.5, help="take-profit %% from entry")
     ap.add_argument("--atr-stop", type=float, default=0.0, help="ATR stop multiplier (0=use --stop %%)")
     ap.add_argument("--atr-tp", type=float, default=0.0, help="ATR take-profit multiplier (0=use --tp %%)")
     ap.add_argument("--no-di-filter", action="store_true", help="disable +DI/-DI direction filter on gold")
+    ap.add_argument("--bos-weight", type=float, default=0.0, help="BoS vote weight (0=disabled)")
+    ap.add_argument("--bos-swing", type=int, default=5, help="BoS swing lookback bars")
+    ap.add_argument("--bos-break", type=float, default=0.0005, help="BoS min break pct")
+    ap.add_argument("--no-stationary", action="store_true", help="disable stationary price features")
+    ap.add_argument("--norm-macd", action="store_true", help="enable ATR-normalized MACD vote (off by default)")
+    ap.add_argument("--zscore-ema", action="store_true", help="enable z-score EMA200 vote (off by default)")
+    ap.add_argument("--pct-rank", action="store_true", help="enable percent-rank range vote (off by default)")
+    ap.add_argument("--vol-gate-low", type=float, default=1.5, help="fire gate multiplier in low vol")
+    ap.add_argument("--vol-gate-normal", type=float, default=1.5, help="fire gate multiplier in normal vol")
+    ap.add_argument("--vol-gate-high", type=float, default=2.5, help="fire gate multiplier in high vol")
+    ap.add_argument("--pct-rank-extreme", type=float, default=90.0, help="percent-rank extreme threshold")
+    ap.add_argument("--zscore-threshold", type=float, default=0.5, help="z-score EMA200 threshold")
     args = ap.parse_args()
 
     print(f"[backtest] fetching gold history ({args.gold_days}d)...")
@@ -42,7 +54,19 @@ def main():
     print(f"[backtest] running engines (eval every {args.eval_every} ticks, "
           f"resolve after {args.resolve_steps} steps, stop {stop_desc} / tp {tp_desc}, "
           f"costs gold {args.cost_gold}% / JD10 {args.cost_jd10}%)...")
-    gold_engine = GoldEngine(use_di_filter=not args.no_di_filter)
+    gold_engine = GoldEngine(use_di_filter=not args.no_di_filter,
+                              bos_weight=args.bos_weight,
+                              bos_swing_lookback=args.bos_swing,
+                              bos_min_break_pct=args.bos_break,
+                              use_stationary=not args.no_stationary,
+                              use_norm_macd=args.norm_macd,
+                              use_zscore_ema=args.zscore_ema,
+                              use_pct_rank=args.pct_rank,
+                              vol_gate_low=args.vol_gate_low,
+                              vol_gate_normal=args.vol_gate_normal,
+                              vol_gate_high=args.vol_gate_high,
+                              pct_rank_extreme=args.pct_rank_extreme,
+                              zscore_ema_threshold=args.zscore_threshold)
     gold_res = run_backtest(gold_ticks, gold_engine, "GOLD",
                             eval_every=args.eval_every,
                             resolve_steps=args.resolve_steps,

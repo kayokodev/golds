@@ -133,6 +133,55 @@ def detect_patterns(df: pd.DataFrame) -> list[str]:
     return patterns
 
 
+def break_of_structure(df: pd.DataFrame, swing_lookback: int = 5,
+                        min_break_pct: float = 0.0005) -> str:
+    """Detect Break of Structure (BoS) — a price-action concept.
+
+    Uses a fractal approach: a bar is a swing high if its high is the max
+    within `swing_lookback` bars on each side. The most recent swing high
+    and swing low act as structure levels. A close above the last swing high
+    (by >= min_break_pct) = bullish BoS; below the last swing low = bearish.
+
+    Optimized: only scans the recent tail (last 50 bars) for swings, not
+    the entire history.
+    """
+    if df is None or len(df) < swing_lookback * 2 + 2:
+        return "NEUTRAL"
+
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    last_close = float(close.iloc[-1])
+
+    # Only look at the last ~60 bars for swing detection
+    scan_end = len(df)
+    scan_start = max(swing_lookback, scan_end - 60)
+
+    swing_high_price = None
+    swing_low_price = None
+
+    for i in range(scan_start, scan_end - 1):
+        h_window = high.iloc[i - swing_lookback:i + swing_lookback + 1]
+        l_window = low.iloc[i - swing_lookback:i + swing_lookback + 1]
+        if high.iloc[i] == h_window.max():
+            swing_high_price = float(high.iloc[i])
+        if low.iloc[i] == l_window.min():
+            swing_low_price = float(low.iloc[i])
+
+    if swing_high_price is None or swing_low_price is None:
+        return "NEUTRAL"
+
+    # Check if price breaks above the most recent swing high
+    if last_close > swing_high_price and (last_close - swing_high_price) / swing_high_price >= min_break_pct:
+        return "BUY"
+
+    # Check if price breaks below the most recent swing low
+    if last_close < swing_low_price and (swing_low_price - last_close) / swing_low_price >= min_break_pct:
+        return "SELL"
+
+    return "NEUTRAL"
+
+
 def stochastic(df: pd.DataFrame, period: int = 14, k_smooth: int = 3, d_smooth: int = 3):
     """Stochastic oscillator — momentum comparing close to recent range.
 
@@ -214,6 +263,65 @@ def supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0):
             trend[i] = -1.0 if upper_band.iloc[i] <= upper_band.iloc[i - 1] else 1.0
 
     return pd.Series(trend, index=df.index)
+
+
+def volatility_regime(atr_series: pd.Series, lookback: int = 50) -> str:
+    """Classify current volatility regime from an ATR series.
+
+    Uses percentile rank of the latest ATR within the lookback window.
+    Returns 'LOW', 'NORMAL', or 'HIGH'.
+    """
+    if atr_series is None or len(atr_series) < lookback:
+        return "NORMAL"
+    window = atr_series.iloc[-lookback:]
+    current = float(atr_series.iloc[-1])
+    pct_rank = (window <= current).sum() / len(window)
+    if pct_rank < 0.25:
+        return "LOW"
+    elif pct_rank > 0.75:
+        return "HIGH"
+    return "NORMAL"
+
+
+def percent_rank(close: pd.Series, lookback: int = 100) -> float:
+    """Percent rank of the current close within the lookback window (0-100).
+
+    0 = lowest close in the window, 100 = highest.
+    """
+    if close is None or len(close) < lookback:
+        return 50.0
+    window = close.iloc[-lookback:]
+    current = float(close.iloc[-1])
+    return 100.0 * (window <= current).sum() / len(window)
+
+
+def zscore(series: pd.Series, lookback: int = 50) -> pd.Series:
+    """Rolling z-score: (value - rolling_mean) / rolling_std.
+
+    Makes a series comparable across different price levels and volatility regimes.
+    """
+    mean = series.rolling(lookback).mean()
+    std = series.rolling(lookback).std()
+    return (series - mean) / std.replace(0, np.nan)
+
+
+def atr_normalized_momentum(close: pd.Series, atr_series: pd.Series,
+                            lookback: int = 50) -> pd.Series:
+    """ATR-normalized momentum: return / rolling_mean(ATR).
+
+    Makes momentum comparable across calm and volatile periods.
+    Returns a Series where values > 0 = bullish momentum, < 0 = bearish.
+    """
+    returns = close.pct_change()
+    atr_mean = atr_series.rolling(lookback).mean()
+    return returns / atr_mean.replace(0, np.nan)
+
+
+def atr_normalized_macd(hist: pd.Series, atr_series: pd.Series,
+                        lookback: int = 50) -> pd.Series:
+    """Normalize MACD histogram by average ATR for regime-independent comparison."""
+    atr_mean = atr_series.rolling(lookback).mean()
+    return hist / atr_mean.replace(0, np.nan)
 
 
 @dataclass

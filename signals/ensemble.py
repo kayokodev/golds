@@ -21,16 +21,26 @@ class Ensemble:
         self.jd10 = JD10Engine()
         self._last_push = {}  # symbol -> (direction, epoch)
 
-    def analyze_all(self, ticks_by_symbol: dict) -> list[Signal]:
+    def analyze_all(self, ticks_by_symbol: dict,
+                    jd10_candles: dict | None = None) -> list[Signal]:
+        """Analyze gold (tick-based) and JD10 (candle-based V7.2)."""
         signals = []
-        for sym, ticks in ticks_by_symbol.items():
-            if not ticks:
-                continue
-            engine = self.gold if sym == config.GOLD_SYMBOL else self.jd10
-            sig = engine.analyze(ticks)
+
+        # Gold: tick-based engine
+        gold_ticks = ticks_by_symbol.get(config.GOLD_SYMBOL, [])
+        if gold_ticks:
+            sig = self.gold.analyze(gold_ticks)
             sig = self._gate(sig)
             if sig:
                 signals.append(sig)
+
+        # JD10: candle-based V7.2 engine
+        if jd10_candles is not None:
+            sig = self.jd10.analyze(jd10_candles)
+            sig = self._gate(sig)
+            if sig:
+                signals.append(sig)
+
         return signals
 
     def _gate(self, sig: Signal) -> Signal | None:

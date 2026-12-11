@@ -3,31 +3,22 @@ BACKTEST REPORT
 ====================================================
 
 [GOLD]
-  Signals      : 535 (open: 3)
-  Wins/Losses  : 245 / 290
-  Win rate     : 45.8%
-  Avg confidence: 65.7%
-  Avg win/loss : +0.575% / -0.408%
-  Expectancy   : 0.043%
-  Profit factor: 1.19
-  Max consec losses: 27
+  Signals      : 104 (open: 4)
+  Wins/Losses  : 55 / 49
+  Win rate     : 52.9%
+  Avg confidence: 52.0%
+  Avg win/loss : +0.514% / -0.462%
+  Expectancy   : 0.054%
+  Profit factor: 1.25
+  Max consec losses: 9
   Factor Attribution (which algorithms were right):
-    EMA200       ~  246/535 (46%)
-    MACD         ~  267/535 (50%)
-    DI           ~  242/535 (45%)
-    EMA          ~  214/462 (46%)
-    Stochastic   ~  178/344 (52%)
+    MACD         ~  55/104 (53%)
+    EMA200       ~  55/104 (53%)
+    DI           ~  55/104 (53%)
+    EMA          ~  53/100 (53%)
+    Stochastic   ~  36/79 (46%)
 
 [JD10]
-  Signals      : 3 (open: 5)
-  Wins/Losses  : 0 / 3
-  Win rate     : 0.0%
-  Avg confidence: 26.4%
-  Avg win/loss : +0.0% / -0.16%
-  Expectancy   : -0.16%
-  Profit factor: 0.0
-  Max consec losses: 3
-  Factor Attribution (which algorithms were right):
-    Momentum     XX  0/3 (0%)
+  Not enough data for backtest.
 
 Note: includes transaction costs; not financial advice.

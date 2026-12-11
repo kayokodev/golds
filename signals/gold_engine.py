@@ -1,17 +1,23 @@
-"""Gold (XAU/USD) signal engine — Stochastic + MACD + EMA ensemble.
+"""Gold (XAU/USD) signal engine — Stochastic + MACD + EMA ensemble with
+stationary price features.
 
-Vote factors: MACD momentum, Stochastic oscillator, EMA trend alignment,
-EMA200 position, candlestick patterns.
-Filters: ADX trend gate, DI direction filter, session filter (London+NY).
+Vote factors: MACD momentum, ATR-normalized MACD, Stochastic oscillator,
+EMA trend alignment, Z-score EMA200 position, candlestick patterns,
+percent-rank range context.
+Filters: ADX trend gate, DI direction filter, session filter (London+NY),
+         volatility-regime adaptive fire gate.
 """
 import datetime as _dt
 
 import pandas as pd
 
 from config import config
-from signals.indicators import (Signal, adx_di, atr, build_candles, detect_patterns,
+from signals.indicators import (Signal, adx_di, atr, break_of_structure,
+                                 build_candles, detect_patterns,
                                  ema, macd, stochastic, support_resistance,
-                                 trend_regime)
+                                 trend_regime, volatility_regime, percent_rank,
+                                 zscore, atr_normalized_macd,
+                                 atr_normalized_momentum)
 
 
 def _in_session(epoch: float, session_start: int, session_end: int) -> bool:
@@ -29,7 +35,19 @@ class GoldEngine:
                  strong_fire_gate: float = 2.5, session_filter: bool = True,
                  session_start: int = 8, session_end: int = 22,
                  stoch_buy: float = 18.0, stoch_sell: float = 82.0,
-                 macd_hysteresis: float = 0.0005):
+                 macd_hysteresis: float = 0.0005,
+                 bos_weight: float = 0.0,
+                 bos_swing_lookback: int = 5,
+                 bos_min_break_pct: float = 0.0005,
+                 use_stationary: bool = True,
+                 use_norm_macd: bool = False,
+                 use_zscore_ema: bool = False,
+                 use_pct_rank: bool = False,
+                 vol_gate_low: float = 1.5,
+                 vol_gate_normal: float = 1.5,
+                 vol_gate_high: float = 2.5,
+                 pct_rank_extreme: float = 90.0,
+                 zscore_ema_threshold: float = 0.5):
         self.adx_hold = adx_hold      # below this -> forced HOLD (no trade)
         self.adx_strong = adx_strong  # above this -> trend votes boosted
         self.adx_boost = adx_boost
@@ -47,6 +65,24 @@ class GoldEngine:
         self.stoch_buy = stoch_buy     # Stochastic < this -> BUY (was 20)
         self.stoch_sell = stoch_sell   # Stochastic > this -> SELL (was 80)
         self.macd_hysteresis = macd_hysteresis  # MACD hist deadband around 0
+        # Break of Structure: weight, swing lookback, and break threshold.
+        # bos_weight=0 disables BoS entirely.
+        self.bos_weight = bos_weight
+        self.bos_swing_lookback = bos_swing_lookback
+        self.bos_min_break_pct = bos_min_break_pct
+        # Stationary price features
+        self.use_stationary = use_stationary
+        self.use_norm_macd = use_norm_macd
+        self.use_zscore_ema = use_zscore_ema
+        self.use_pct_rank = use_pct_rank
+        # Adaptive fire gate multipliers by volatility regime
+        self.vol_gate_low = vol_gate_low      # low-vol: looser gate
+        self.vol_gate_normal = vol_gate_normal  # normal: default gate
+        self.vol_gate_high = vol_gate_high    # high-vol: tighter gate
+        # Percent-rank extreme threshold (above = overextended)
+        self.pct_rank_extreme = pct_rank_extreme
+        # Z-score threshold for EMA200 distance vote
+        self.zscore_ema_threshold = zscore_ema_threshold
 
     def analyze(self, ticks) -> Signal:
         if len(ticks) < 30:
@@ -80,7 +116,24 @@ class GoldEngine:
         adx_val = float(adx_series.iloc[-1]) if len(candles) >= 30 else 0.0
         plus_di_val = float(plus_di.iloc[-1]) if len(candles) >= 30 else 0.0
         minus_di_val = float(minus_di.iloc[-1]) if len(candles) >= 30 else 0.0
-        atr_val = float(atr(candles).iloc[-1]) if len(candles) >= 30 else 0.0
+        atr_series = atr(candles)
+        atr_val = float(atr_series.iloc[-1]) if len(candles) >= 30 else 0.0
+
+        # --- Stationary price features ---
+        vol_regime = "NORMAL"
+        pct_rank_val = 50.0
+        zscore_ema_val = 0.0
+        norm_macd_val = 0.0
+        if self.use_stationary and len(candles) >= 50:
+            vol_regime = volatility_regime(atr_series, lookback=50)
+            pct_rank_val = percent_rank(close, lookback=100)
+            # Z-score of price distance from EMA200
+            ema200_dist = close - ema200
+            zscore_ema_series = zscore(ema200_dist, lookback=50)
+            zscore_ema_val = float(zscore_ema_series.iloc[-1]) if pd.notna(zscore_ema_series.iloc[-1]) else 0.0
+            # ATR-normalized MACD for regime-independent momentum
+            norm_macd_series = atr_normalized_macd(hist, atr_series, lookback=50)
+            norm_macd_val = float(norm_macd_series.iloc[-1]) if pd.notna(norm_macd_series.iloc[-1]) else 0.0
 
         votes = {"BUY": 0.0, "SELL": 0.0}
         breakdown = {}
@@ -97,6 +150,21 @@ class GoldEngine:
             breakdown["MACD"] = "SELL"
         if abs(hist_now) <= self.macd_hysteresis:
             breakdown["MACD"] = "NEUTRAL"
+
+        # 1b) ATR-normalized MACD — regime-independent momentum vote
+        # Only fires when normalized MACD is strongly positive/negative
+        if self.use_stationary and self.use_norm_macd and len(candles) >= 50:
+            norm_macd_threshold = 0.0002  # ~0.02% of ATR per bar
+            if norm_macd_val > norm_macd_threshold:
+                votes["BUY"] += 0.8
+                breakdown["NormMACD"] = "BUY"
+            elif norm_macd_val < -norm_macd_threshold:
+                votes["SELL"] += 0.8
+                breakdown["NormMACD"] = "SELL"
+            else:
+                breakdown["NormMACD"] = "NEUTRAL"
+        else:
+            breakdown["NormMACD"] = "NEUTRAL"
 
         # 2) Stochastic oscillator — momentum vs recent range
         try:
@@ -122,13 +190,39 @@ class GoldEngine:
             breakdown["EMA"] = "SELL"
         else:
             breakdown["EMA"] = "NEUTRAL"
-        # price vs EMA200
-        if price > ema200.iloc[-1]:
-            votes["BUY"] += 0.8
-            breakdown["EMA200"] = "BUY"
+        # price vs EMA200 — using z-score for regime-adjusted vote
+        # z-score > threshold => meaningfully above EMA200 (BUY)
+        # z-score < -threshold => meaningfully below EMA200 (SELL)
+        # near zero => NEUTRAL (don't vote)
+        if self.use_stationary and self.use_zscore_ema and len(candles) >= 50:
+            if zscore_ema_val > self.zscore_ema_threshold:
+                votes["BUY"] += 0.8
+                breakdown["EMA200"] = "BUY"
+            elif zscore_ema_val < -self.zscore_ema_threshold:
+                votes["SELL"] += 0.8
+                breakdown["EMA200"] = "SELL"
+            else:
+                breakdown["EMA200"] = "NEUTRAL"
         else:
-            votes["SELL"] += 0.8
-            breakdown["EMA200"] = "SELL"
+            if price > ema200.iloc[-1]:
+                votes["BUY"] += 0.8
+                breakdown["EMA200"] = "BUY"
+            else:
+                votes["SELL"] += 0.8
+                breakdown["EMA200"] = "SELL"
+
+        # 2e) Percent-rank range context — overextended price mean-reversion warning
+        # If price is at extreme percentile (>90 = near top of range),
+        # add a small SELL counter-vote to discourage chasing extended prices.
+        if self.use_stationary and self.use_pct_rank and len(candles) >= 50:
+            if pct_rank_val >= self.pct_rank_extreme:
+                votes["SELL"] += 0.3
+                breakdown["PctRank"] = "SELL"
+            elif pct_rank_val <= (100 - self.pct_rank_extreme):
+                votes["BUY"] += 0.3
+                breakdown["PctRank"] = "BUY"
+            else:
+                breakdown["PctRank"] = "NEUTRAL"
 
         # 2c) Candlestick patterns
         patterns = detect_patterns(candles)
@@ -146,6 +240,21 @@ class GoldEngine:
             breakdown["Pattern"] = "SELL"
         else:
             breakdown["Pattern"] = "NEUTRAL"
+
+        # 2d) Break of Structure (BoS) — price-action break of recent swing high/low
+        if self.bos_weight > 0:
+            bos = break_of_structure(candles, swing_lookback=self.bos_swing_lookback,
+                                      min_break_pct=self.bos_min_break_pct)
+            if bos == "BUY":
+                votes["BUY"] += self.bos_weight
+                breakdown["BoS"] = "BUY"
+            elif bos == "SELL":
+                votes["SELL"] += self.bos_weight
+                breakdown["BoS"] = "SELL"
+            else:
+                breakdown["BoS"] = "NEUTRAL"
+        else:
+            breakdown["BoS"] = "NEUTRAL"
 
         # 3) ADX trend-strength filter: only trade when a real trend exists
         if adx_val < self.adx_hold:
@@ -181,15 +290,27 @@ class GoldEngine:
                 breakdown["DI"] = "NEUTRAL"
 
         total = votes["BUY"] + votes["SELL"]
-        # Adaptive fire gate: require high conviction in strong trends,
-        # lower threshold in moderate trends. This captures the high-gate
-        # benefit during confirmed trends without going inactive in chop.
-        effective_gate = self.strong_fire_gate if adx_val >= self.adx_strong else self.fire_gate
+        # Adaptive fire gate: adjust threshold by trend strength AND volatility regime.
+        # - Strong trend (ADX >= strong): require higher conviction
+        # - High volatility: raise gate (more selective, avoid whipsaw in chaos)
+        # - Low volatility: lower gate (trends are cleaner, easier to confirm)
+        if self.use_stationary and len(candles) >= 50:
+            if vol_regime == "HIGH":
+                vol_gate = self.vol_gate_high
+            elif vol_regime == "LOW":
+                vol_gate = self.vol_gate_low
+            else:
+                vol_gate = self.vol_gate_normal
+        else:
+            vol_gate = self.vol_gate_normal
+
+        base_gate = self.strong_fire_gate if adx_val >= self.adx_strong else self.fire_gate
+        effective_gate = base_gate * vol_gate
         if total < effective_gate:
             return Signal(config.GOLD_SYMBOL, "HOLD", min(40.0, total * 15), price,
-                          f"Pasar sideways (regime: {regime}, ADX {adx_val:.0f}), tidak ada sinyal kuat.",
+                          f"Pasar sideways (regime: {regime}, ADX {adx_val:.0f}, vol: {vol_regime}), tidak ada sinyal kuat.",
                           {"support": support, "resistance": resistance, "regime": regime,
-                           "adx": adx_val, "votes": breakdown})
+                           "adx": adx_val, "vol_regime": vol_regime, "votes": breakdown})
 
         direction = "BUY" if votes["BUY"] >= votes["SELL"] else "SELL"
         net = abs(votes["BUY"] - votes["SELL"])
@@ -197,9 +318,10 @@ class GoldEngine:
         confidence = min(90.0, round(15.0 + net * 12.0 * agreement, 1))
 
         reason = (
-            f"Regime {regime} (ADX {adx_val:.0f}); "
+            f"Regime {regime} (ADX {adx_val:.0f}, vol: {vol_regime}); "
             f"MACD {'bullish' if hist_now > 0 else 'bearish'}; "
-            f"Stochastic {stoch_k:.0f}."
+            f"Stochastic {stoch_k:.0f}; "
+            f"Range {pct_rank_val:.0f}%."
         )
         if di_note:
             reason = f"{reason} DI: {di_note}."
@@ -207,4 +329,6 @@ class GoldEngine:
                       {"support": support, "resistance": resistance, "regime": regime,
                        "adx": adx_val, "atr": atr_val,
                        "plus_di": plus_di_val, "minus_di": minus_di_val,
+                       "vol_regime": vol_regime, "pct_rank": pct_rank_val,
+                       "zscore_ema": zscore_ema_val,
                        "votes": breakdown})

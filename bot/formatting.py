@@ -346,28 +346,28 @@ def heartbeat_message(data: dict, lang: str, config) -> str:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     lines = []
+    for sym, info in data.items():
+        price = info.get("price")
+        change = info.get("change")
+        name = ASSET_NAMES.get(sym, {}).get("id" if lang == "id" else "en", sym)
+        if price is None:
+            lines.append(f"• <b>{esc(name)}</b>: <i>— data belum tersedia —</i>")
+        else:
+            icon = "📈" if (change is not None and change >= 0) else "📉"
+            if change is not None:
+                lines.append(f"• <b>{esc(name)}</b>: <code>{price:,.2f}</code> {icon} <b>{change:+.2f}%</b>")
+            else:
+                lines.append(f"• <b>{esc(name)}</b>: <code>{price:,.2f}</code>")
     if lang == "id":
-        lines.append(f"🟢 <b>BOT BERAKSI — Heartbeat</b>")
-        lines.append(f"🕒 {ts}")
-        for sym, info in data.items():
-            price = info.get("price", 0)
-            change = info.get("change_pct", 0)
-            icon = "📈" if change >= 0 else "📉"
-            name_id = ASSET_NAMES.get(sym, {}).get("id", sym)
-            lines.append(f"• <b>{esc(name_id)}</b>: <code>{price:,.2f}</code> {icon} <b>{change:+.2f}%</b>")
+        lines.insert(0, f"🟢 <b>BOT BERAKSI — Heartbeat</b>")
+        lines.insert(1, f"🕒 {ts}")
         jd_status = "✅ Aktif" if config.JD10_PUSH_SIGNALS else "💤 Nonaktif"
         lines.append(f"• JD10 sinyal: {jd_status}")
         lines.append("")
         lines.append("<i>Bot berjalan normal. Gunakan /price untuk detail, /stats untuk statistik.</i>")
     else:
-        lines.append(f"🟢 <b>BOT ALIVE — Heartbeat</b>")
-        lines.append(f"🕒 {ts}")
-        for sym, info in data.items():
-            price = info.get("price", 0)
-            change = info.get("change_pct", 0)
-            icon = "📈" if change >= 0 else "📉"
-            name_en = ASSET_NAMES.get(sym, {}).get("en", sym)
-            lines.append(f"• <b>{esc(name_en)}</b>: <code>{price:,.2f}</code> {icon} <b>{change:+.2f}%</b>")
+        lines.insert(0, f"🟢 <b>BOT ALIVE — Heartbeat</b>")
+        lines.insert(1, f"🕒 {ts}")
         jd_status = "✅ On" if config.JD10_PUSH_SIGNALS else "💤 Off"
         lines.append(f"• JD10 signals: {jd_status}")
         lines.append("")
